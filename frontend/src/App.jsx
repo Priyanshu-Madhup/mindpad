@@ -56,6 +56,7 @@ import {
   Brain,
   Crown,
   Tag,
+  File
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
@@ -208,6 +209,7 @@ export default function App() {
   const [copiedMsgIdx, setCopiedMsgIdx] = useState(null);     // index of message whose text was copied
   const [openSourceKey, setOpenSourceKey] = useState(null);   // "msgIdx-srcIdx" for source popover on touch
   const [openNotebookId, setOpenNotebookId] = useState(null); // which notebook's PDF drawer is open
+  const [openFilesNotebookId, setOpenFilesNotebookId] = useState(null); // open state for Files section
   const [showSourceModal, setShowSourceModal] = useState(false);
   const [sourceModalTargetId, setSourceModalTargetId] = useState(null);
   const [showUrlInput, setShowUrlInput] = useState(false);
@@ -574,6 +576,10 @@ export default function App() {
   const [editingName, setEditingName] = useState('');
   const loadingNotebooksRef = useRef(false); // guard: prevent concurrent loadNotebooks calls
 
+  //file states
+  const [notebookFiles, setNotebookFiles] = useState({});
+  const [uploadingFile, setUploadingFile] = useState(false);
+
   // ── Voice recording (Speech-to-Text) ──────────────────────────────
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -632,6 +638,7 @@ export default function App() {
   const chatEndRef = React.useRef(null);
   const chatScrollRef = React.useRef(null);
   const fileInputRef = React.useRef(null);
+  const fileUploadTargetRef = useRef(null);
 
   const [attachedImage, setAttachedImage] = useState(null); // { dataUrl, base64, mimeType, name }
 
@@ -719,7 +726,7 @@ export default function App() {
         // Open the most recently created notebook (last in ASC sorted list)
         const last = list[list.length - 1];
         setActiveNotebookId(last.id);
-        await Promise.all([loadHistory(last.id), loadPdfs(last.id)]);
+        await Promise.all([loadHistory(last.id), loadPdfs(last.id)], loadNotebookFiles(last.id));
       }
     } catch (err) {
       console.error('Failed to load notebooks:', err);
@@ -742,12 +749,100 @@ export default function App() {
       const newNb = { id: nb.id, name: nb.name, updated_at: new Date().toISOString() };
       setNotebooks(prev => [...prev, newNb]); // append to end — preserve creation order
       setActiveNotebookId(nb.id);
+      setNotebookFiles(prev => ({
+          ...prev,
+          [nb.id]: [],
+        }));
       setChatHistory([]);
       if (!silent) setSidebarOpen(false);
     } catch (err) {
       console.error('Failed to create notebook:', err);
     }
   };
+
+  //----------------------------Notebook Files----------------------------------------------------
+
+  //Upload Notebooks
+  const uploadNotebookFile = async (notebookId, file) => {
+  setUploadingFile(true);
+
+  try {
+    const token = await getToken();
+    if (!token) return null;
+
+    // =====================================================
+    // FIREBASE STORAGE (Production)
+    // =====================================================
+    const storagePath = `notebook-files/${notebookId}/${Date.now()}-${file.name}`;
+
+    const storageRef = ref(storage, storagePath);
+
+    await uploadBytes(storageRef, file);
+
+    const firebaseUrl = await getDownloadURL(storageRef);
+
+    // =====================================================
+    // MOCK STORAGE (For quick testing without Firebase)
+    // Uncomment these 2 lines and comment the Firebase block above.
+    // =====================================================
+    // const firebaseUrl = `https://dummy-storage.local/${encodeURIComponent(file.name)}`;
+    // const storagePath = `mock/${Date.now()}-${file.name}`;
+
+    const response = await fetch(`${BACKEND_URL}/notebook-files`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        notebook_id: notebookId,
+        original_filename: file.name,
+        firebase_url: firebaseUrl,
+        firebase_path: storagePath,
+        mime_type: file.type,
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error("Failed to save file metadata");
+    }
+
+    await loadNotebookFiles(notebookId);
+
+  } catch (err) {
+    console.error("[Notebook File Upload]", err);
+    alert("File upload failed.");
+  } finally {
+    setUploadingFile(false);
+  }
+};
+
+  //Load notebook
+  const loadNotebookFiles = async (notebookId) => {
+  try {
+    const token = await getToken();
+    if (!token) return;
+    const res = await fetch(
+      `${BACKEND_URL}/notebook-files/${notebookId}`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+
+    if (!res.ok) return;
+
+    const files = await res.json();
+
+    setNotebookFiles(prev => ({
+          ...prev,
+          [notebookId]: files,
+        }));
+      } catch (err) {
+        console.error("[Notebook Files]", err);
+      }
+    };
 
   // ── PDF helpers ─────────────────────────────────────────────────────────────
   const loadPdfs = async (notebookId) => {
@@ -838,6 +933,7 @@ export default function App() {
     return uploaded;
   };
 
+
   const deletePdf = async (notebookId, docId, e) => {
     e.preventDefault();
     try {
@@ -884,7 +980,7 @@ export default function App() {
     setActiveNotebookId(id);
     setChatHistory([]);
     setSidebarOpen(false);
-    await Promise.all([loadHistory(id), loadPdfs(id)]);
+    await Promise.all([loadHistory(id), loadPdfs(id),loadNotebookFiles(id)]);
   };
 
   const deleteNotebook = async (id, e) => {
@@ -892,7 +988,7 @@ export default function App() {
     if (!window.confirm('Delete this notebook and all its chats?')) return;
     try {
       const token = await getToken();
-      if (!token) return;
+      if (!token) return
       const res = await fetch(`${BACKEND_URL}/notebooks/${id}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
@@ -906,6 +1002,12 @@ export default function App() {
         const next = { ...prev };
         delete next[id];
         return next;
+      });
+      
+      setNotebookFiles(prev => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
       });
 
       if (activeNotebookId === id) {
@@ -2823,12 +2925,12 @@ export default function App() {
                                 {notebookPdfs[nb.id] === undefined && !uploadingPdf && (
                                   <div className="flex items-center gap-1.5 py-1 px-1.5">
                                     <Loader2 className="w-3 h-3 animate-spin text-slate-400 shrink-0" />
-                                    <span className="text-[11px] text-slate-400">Loading…</span>
+                                    <span className="text-[11px] text-slate-400">Loading....</span>
                                   </div>
                                 )}
                                 {notebookPdfs[nb.id] !== undefined && (notebookPdfs[nb.id] || []).length === 0 && !uploadingPdf ? (
                                   <p className="text-[11px] text-slate-400 dark:text-slate-500 py-1.5 italic">
-                                    No PDFs yet — upload to add sources
+                                    No PDFs yet
                                   </p>
                                 ) : (
                                   (notebookPdfs[nb.id] || []).map((pdf, pIdx) => (
@@ -2896,8 +2998,53 @@ export default function App() {
                                   <Plus className="w-3 h-3" />
                                   Upload Source
                                 </button>
+
+                                {/* Files Section */}
+                              <div className="border-t border-slate-200 dark:border-slate-700 mt-2 pt-2">
+                                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                                  Files
+                                </p>
+
+                                {notebookFiles[nb.id] === undefined ? (
+                                  <p className="text-[11px] text-slate-400 italic">
+                                    No Files yet
+                                  </p>
+                                ) : notebookFiles[nb.id].length === 0 ? (
+                                  <p className="text-[11px] text-slate-400 italic">
+                                    No files uploaded
+                                  </p>
+                                ) : (
+                                  notebookFiles[nb.id].map((file) => (
+                                    <div
+                                      key={file.id}
+                                      className="flex items-center gap-2 py-1 px-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                                    >
+                                      <File className="w-3 h-3 text-slate-400 shrink-0" />
+
+                                      <span
+                                        className="text-[11px] text-slate-600 dark:text-slate-300 truncate"
+                                        title={file.original_filename}
+                                      >
+                                        {file.original_filename}
+                                      </span>
+                                    </div>
+                                  ))
+                                )}
+
+                                <button
+                                  onClick={() => {
+                                    fileUploadTargetRef.current = nb.id;
+                                    fileInputRef.current?.click();
+                                  }}
+                                  className="flex items-center gap-1.5 text-[11px] text-primary/70 hover:text-primary dark:text-slate-400 dark:hover:text-slate-200 font-medium py-1 px-1.5 transition-colors w-full"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                  Upload File
+                                </button>
+                              </div>
                               </div>
                             )}
+                            
                           </div>
                         );
                       })}
@@ -2955,6 +3102,23 @@ export default function App() {
                       }
                     }
                   }}
+                />
+
+                {/* Hidden Notebook File input */}
+                <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".doc,.docx,.ppt,.pptx,.xls,.xlsx,.csv,.txt,.zip"
+                    className="hidden"
+                    onChange={async (e) => {
+                        const notebookId = fileUploadTargetRef.current;
+                        if (!notebookId || !e.target.files?.length) return;
+
+                        const file = e.target.files[0];
+                        e.target.value = "";
+
+                        await uploadNotebookFile(notebookId, file);
+                    }}
                 />
 
                 <div className="mt-auto pt-4 border-t border-slate-200 dark:border-slate-700 space-y-1 relative">
@@ -3588,7 +3752,20 @@ export default function App() {
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*,.pdf,application/pdf"
+              accept="
+                    image/*,
+                    .pdf,
+                    application/pdf,
+                    .doc,
+                    .docx,
+                    .ppt,
+                    .pptx,
+                    .xls,
+                    .xlsx,
+                    .csv,
+                    .txt,
+                    .zip
+                    "
               className="hidden"
               onChange={async (e) => {
                 const file = e.target.files?.[0];
@@ -3651,18 +3828,31 @@ export default function App() {
                 }
 
                 // Image → multimodal input (existing behaviour)
-                const reader = new FileReader();
-                reader.onload = (ev) => {
-                  const dataUrl = ev.target.result;
-                  setAttachedImage({
-                    dataUrl,
-                    base64: dataUrl.split(',')[1],
-                    mimeType: file.type,
-                    name: file.name,
-                  });
-                };
-                reader.readAsDataURL(file);
+                // Image → multimodal input (existing behaviour)
+                if (file.type.startsWith("image/")) {
+                  const reader = new FileReader();
+                  reader.onload = (ev) => {
+                    const dataUrl = ev.target.result;
+                    setAttachedImage({
+                      dataUrl,
+                      base64: dataUrl.split(",")[1],
+                      mimeType: file.type,
+                      name: file.name,
+                    });
+                  };
+                  reader.readAsDataURL(file);
+                  return;
+                }
+
+                // Other supported files
+                if (!activeNotebookId) {
+                  alert("Please select or create a notebook first.");
+                  return;
+                }
+
+                await uploadNotebookFile(activeNotebookId, file);
               }}
+              
             />
             <div className="w-full relative group">
               {/* Image preview above the input */}
@@ -3698,11 +3888,11 @@ export default function App() {
                     data-tour="pdf-upload"
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className={`mt-1 p-2 rounded-xl transition-all shrink-0 ${attachedImage || uploadingPdf
+                    className={`mt-1 p-2 rounded-xl transition-all shrink-0 ${attachedImage || uploadingPdf || uploadingFile
                         ? 'text-primary bg-primary/10'
                         : 'text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                       }`}
-                    title="Attach image or PDF"
+                    title="Attach file"
                   >
                     <Paperclip className="w-4 h-4" />
                   </button>
